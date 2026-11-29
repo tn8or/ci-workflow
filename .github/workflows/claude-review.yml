@@ -29,8 +29,12 @@ on:
         type: string
         default: '^(docs/|tests/ansible-test/)|\.md$|\.sha256$|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|uv\.lock|Cargo\.lock|go\.sum)$|(^|/)dashboards?/.*\.json$'
     secrets:
+      # Set one of these. If CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) is set,
+      # the review runs on the Claude subscription; otherwise on the API key.
       ANTHROPIC_API_KEY:
-        required: true
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
 
 # A new push cancels the running review (including the debounce wait).
 concurrency:
@@ -44,7 +48,7 @@ permissions:
 
 jobs:
   review:
-    if: github.event.pull_request.draft == false
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -162,7 +166,8 @@ jobs:
       - uses: anthropics/claude-code-action@v1
         if: steps.gate.outputs.skip != 'true'
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
           github_token: ${{ github.token }}
           prompt: |
             Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }} for security and runtime problems. Stop as early as you can.
