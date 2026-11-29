@@ -199,7 +199,8 @@ jobs:
             ## Review
             - Read AGENTS.md once, if it exists. Check the changed lines against its rules for the paths touched.
             - Read the diff of the listed files only: `git diff ${{ steps.gate.outputs.diffbase }}...HEAD -- <file>`. Comment only on problems introduced in that diff.
-            - Open another file only to confirm a concrete suspected bug; at most 5 such files.
+            - A changed line can break unchanged code. When the diff adds or changes a secret, credential, variable, input, config key or function signature, Grep for where it is used and check that use too: a secret reaching a task, log, URL or output without `no_log`/redaction, a renamed key still read under its old name, a new input that is never validated. Report it on the changed line that introduces it.
+            - Otherwise open another file only to confirm a concrete suspected bug; at most 5 other files in total.
             - Never raise anything already in the list of earlier comments, open or resolved.
 
             ## What qualifies
@@ -261,7 +262,8 @@ jobs:
             ## Review
             - Read AGENTS.md once, if it exists. Check the changed lines against its rules for the paths touched.
             - Read the diff of the listed files only: `git diff ${{ steps.gate.outputs.diffbase }}...HEAD -- <file>`. Comment only on problems introduced in that diff.
-            - Open another file only to confirm a concrete suspected bug; at most 5 such files.
+            - A changed line can break unchanged code. When the diff adds or changes a secret, credential, variable, input, config key or function signature, Grep for where it is used and check that use too: a secret reaching a task, log, URL or output without `no_log`/redaction, a renamed key still read under its old name, a new input that is never validated. Report it on the changed line that introduces it.
+            - Otherwise open another file only to confirm a concrete suspected bug; at most 5 other files in total.
             - Never raise anything already in the list of earlier comments, open or resolved.
 
             ## What qualifies
@@ -320,7 +322,26 @@ jobs:
           elif [ "$API_OUTCOME" = success ]; then via="API key"; exec_file="$API_EXEC"
           else via="none (failed)"; exec_file=""; fi
           res() { jq -r "[.[] | select(.type==\"result\")] | last | $1 // empty" "$exec_file" 2>/dev/null; }
-          turns=$(res .num_turns); cost=$(res .total_cost_usd); secs=$(( $(res .duration_ms || echo 0) / 1000 ))
+          turns=$(res .num_turns); cost=$(res .total_cost_usd); ms=$(res .duration_ms); secs=$(( ${ms:-0} / 1000 ))
+          # Evidence of reading: which listed files were in a `git diff` call, and other files opened.
+          tools() { jq -r '.[] | select(.type=="assistant") | .message.content[]? | select(.type=="tool_use") | '"$1" "$exec_file" 2>/dev/null; }
+          diffs=$(tools 'select(.name=="Bash") | .input.command // empty' | grep -E '^git diff' || true)
+          ndiff=$(grep -c . <<<"$diffs" || true)
+          if [ "$ndiff" -gt 0 ] && grep -qvE ' -- ' <<<"$diffs"; then
+            covered=$NFILES   # a git diff without a path list covers every file
+          else
+            covered=0
+            while IFS= read -r f; do
+              [ -n "$f" ] && grep -qF -- "$f" <<<"$diffs" && covered=$((covered+1))
+            done <<<"$FILES"
+          fi
+          opened=$(tools 'select(.name=="Read") | .input.file_path // empty' | sort -u | grep -c . || true)
+          ncalls=$(tools '.name' | grep -c . || true)
+          if [ "$ncalls" -gt 0 ]; then
+            reading="read the diff of $covered/$NFILES file(s), opened $opened other file(s)"
+          else
+            reading="tool calls not found in the transcript"; covered=$NFILES
+          fi
           comments=$(gh api --paginate "repos/$REPO/pulls/$PR/comments" \
             --jq "[.[] | select(.user.login==\"github-actions[bot]\" and .created_at >= \"$REVIEW_START\")] | length" | awk '{s+=$1} END{print s+0}')
           resolved=$(cat "$RUNNER_TEMP/resolved-count" 2>/dev/null || echo 0)
@@ -329,7 +350,11 @@ jobs:
           else verdict="no findings"; fi
           [ "$resolved" -gt 0 ] && verdict="$verdict, $resolved earlier thread(s) resolved as fixed"
           short_model=${MODEL#claude-}
-          note="$verdict. Round $ROUND ($MODE), $NFILES file(s), $LINES changed line(s), $short_model via $via${turns:+, $turns turns}."
+          [ -n "$exec_file" ] || reading="no transcript"
+          if [ -n "$exec_file" ] && [ "$covered" -lt "$NFILES" ]; then
+            echo "::warning::Claude read the diff of only $covered of $NFILES file(s)"
+          fi
+          note="$verdict. Round $ROUND ($MODE), $NFILES file(s), $LINES changed line(s); $reading. $short_model via $via${turns:+, $turns turns}."
           echo "note=$note" >> "$GITHUB_OUTPUT"
           {
             echo "### Claude review: $verdict"
@@ -338,6 +363,7 @@ jobs:
             echo "|---|---|"
             echo "| Round | $ROUND ($MODE) |"
             echo "| Diff | $NFILES file(s), $LINES changed line(s) |"
+            echo "| Reading | $reading |"
             echo "| Model | \`$MODEL\` via $via |"
             [ -n "$turns" ] && echo "| Work | $turns turns, ${secs}s${cost:+, ~\$$cost at API prices} |"
             echo "| Inline comments | $comments |"
