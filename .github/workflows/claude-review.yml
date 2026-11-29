@@ -21,9 +21,9 @@ on:
         type: number
         default: 2
       debounce_seconds:
-        description: Wait before reviewing, so a burst of pushes collapses into one review
+        description: Wait before reviewing, so a burst of pushes collapses into one review (PRs are marked ready only once CI is green)
         type: number
-        default: 120
+        default: 30
       ignore_regex:
         description: Changed files matching this (ERE) are not reviewed
         type: string
@@ -59,13 +59,16 @@ jobs:
       HAS_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
     steps:
       - name: Debounce
-        run: sleep ${{ inputs.debounce_seconds }}
+        run: |
+          echo "REVIEW_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          sleep ${{ inputs.debounce_seconds }}
 
       - name: Install ledger helper
         run: |
           cat > "$RUNNER_TEMP/ledger.sh" <<'EOF'
           #!/usr/bin/env bash
-          # Ledger = one PR comment by github-actions[bot] with lines "sha12 YYYY-MM-DD".
+          # Ledger = one PR comment by github-actions[bot] with lines "sha12 YYYY-MM-DD"
+          # and a "Last review:" line saying what the latest run did.
           set -euo pipefail
           marker='<!-- claude-review-ledger -->'
           cid=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
@@ -78,13 +81,14 @@ jobs:
             read) printf '%s\n' "$current" ;;
             add)
               new=$(printf '%s\n%s %s\n' "$current" "$2" "$(date -u +%F)" | awk 'NF && !seen[$1]++')
-              body="$marker"$'\n'"Claude review ledger (do not edit)"$'\n'"$new"
+              note="${3:-}"
+              body="$marker"$'\n'"**Last review** (\`$2\`): ${note:-done}"$'\n\n'"<details><summary>Reviewed commits (do not edit)</summary>"$'\n\n'"$new"$'\n\n'"</details>"
               if [ -n "$cid" ]; then
                 gh api -X PATCH "repos/$REPO/issues/comments/$cid" -f body="$body" >/dev/null
               else
                 gh api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
               fi ;;
-            *) echo "usage: ledger.sh read|add <sha12>" >&2; exit 2 ;;
+            *) echo "usage: ledger.sh read | add <sha12> [note]" >&2; exit 2 ;;
           esac
           EOF
           chmod +x "$RUNNER_TEMP/ledger.sh"
@@ -99,7 +103,10 @@ jobs:
           FULL_ROUNDS: ${{ inputs.full_rounds }}
         run: |
           set -euo pipefail
-          skip() { echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Skipping: $1"; exit 0; }
+          skip() {
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Skipping: $1"
+            printf '### Claude review: skipped\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          }
 
           pr=$(gh api "repos/$REPO/pulls/$PR")
           head=$(jq -r .head.sha <<<"$pr")
@@ -125,7 +132,7 @@ jobs:
           fi
           changed=$(awk -F'\t' -v re="$IGNORE" 'NF && $2 !~ re' <<<"$changed")
           if [ -z "$changed" ]; then
-            "$RUNNER_TEMP/ledger.sh" add "$sha12"
+            "$RUNNER_TEMP/ledger.sh" add "$sha12" "skipped, only docs, tests or lockfiles changed"
             skip "nothing reviewable changed"
           fi
           files=$(cut -f2 <<<"$changed")
@@ -154,6 +161,8 @@ jobs:
             echo "turns=$turns"
             echo "mode=$mode"
             echo "round=$((rounds+1))"
+            echo "lines=$lines"
+            echo "nfiles=$(grep -c . <<<"$files")"
             echo "files<<$d"; echo "$files"; echo "$d"
             echo "prior<<$d"; echo "${prior:-none}"; echo "$d"
           } >> "$GITHUB_OUTPUT"
@@ -280,6 +289,7 @@ jobs:
         run: |
           set -euo pipefail
           f="$RUNNER_TEMP/claude-fixed.txt"
+          echo 0 > "$RUNNER_TEMP/resolved-count"
           [ -s "$f" ] || exit 0
           grep -E '^[0-9]+$' "$f" | sort -u | while read -r id; do
             # Only threads that are ours and still open.
@@ -287,12 +297,65 @@ jobs:
             [ -n "$tid" ] || continue
             gh api graphql -f id="$tid" -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}' >/dev/null
             echo "Resolved thread for comment $id"
+            echo $(( $(cat "$RUNNER_TEMP/resolved-count") + 1 )) > "$RUNNER_TEMP/resolved-count"
           done
+
+      - name: Summary
+        id: summary
+        if: always() && steps.gate.outputs.skip == 'false'
+        env:
+          API_OUTCOME: ${{ steps.review_api.outcome }}
+          OAUTH_OUTCOME: ${{ steps.review_oauth.outcome }}
+          API_EXEC: ${{ steps.review_api.outputs.execution_file }}
+          OAUTH_EXEC: ${{ steps.review_oauth.outputs.execution_file }}
+          MODEL: ${{ steps.gate.outputs.model }}
+          MODE: ${{ steps.gate.outputs.mode }}
+          ROUND: ${{ steps.gate.outputs.round }}
+          LINES: ${{ steps.gate.outputs.lines }}
+          NFILES: ${{ steps.gate.outputs.nfiles }}
+          FILES: ${{ steps.gate.outputs.files }}
+        run: |
+          set -uo pipefail
+          if [ "$OAUTH_OUTCOME" = success ]; then via="subscription"; exec_file="$OAUTH_EXEC"
+          elif [ "$API_OUTCOME" = success ]; then via="API key"; exec_file="$API_EXEC"
+          else via="none (failed)"; exec_file=""; fi
+          res() { jq -r "[.[] | select(.type==\"result\")] | last | $1 // empty" "$exec_file" 2>/dev/null; }
+          turns=$(res .num_turns); cost=$(res .total_cost_usd); secs=$(( $(res .duration_ms || echo 0) / 1000 ))
+          comments=$(gh api --paginate "repos/$REPO/pulls/$PR/comments" \
+            --jq "[.[] | select(.user.login==\"github-actions[bot]\" and .created_at >= \"$REVIEW_START\")] | length" | awk '{s+=$1} END{print s+0}')
+          resolved=$(cat "$RUNNER_TEMP/resolved-count" 2>/dev/null || echo 0)
+          if [ "$via" = "none (failed)" ]; then verdict="review failed, see the job log"
+          elif [ "$comments" -gt 0 ]; then verdict="$comments finding(s) posted inline"
+          else verdict="no findings"; fi
+          [ "$resolved" -gt 0 ] && verdict="$verdict, $resolved earlier thread(s) resolved as fixed"
+          short_model=${MODEL#claude-}
+          note="$verdict. Round $ROUND ($MODE), $NFILES file(s), $LINES changed line(s), $short_model via $via${turns:+, $turns turns}."
+          echo "note=$note" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Claude review: $verdict"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Round | $ROUND ($MODE) |"
+            echo "| Diff | $NFILES file(s), $LINES changed line(s) |"
+            echo "| Model | \`$MODEL\` via $via |"
+            [ -n "$turns" ] && echo "| Work | $turns turns, ${secs}s${cost:+, ~\$$cost at API prices} |"
+            echo "| Inline comments | $comments |"
+            echo "| Threads resolved as fixed | $resolved |"
+            echo
+            echo "<details><summary>Files reviewed</summary>"
+            echo
+            sed 's/^/- `/; s/$/`/' <<<"$FILES"
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record reviewed SHA
         if: steps.review_api.outcome == 'success' || steps.review_oauth.outcome == 'success'
+        env:
+          NOTE: ${{ steps.summary.outputs.note }}
         run: |
           head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
           if [ "${head:0:12}" = "${{ steps.gate.outputs.sha12 }}" ]; then
-            "$RUNNER_TEMP/ledger.sh" add "${{ steps.gate.outputs.sha12 }}"
+            "$RUNNER_TEMP/ledger.sh" add "${{ steps.gate.outputs.sha12 }}" "$NOTE"
           fi
