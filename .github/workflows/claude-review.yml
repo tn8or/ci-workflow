@@ -21,9 +21,9 @@ on:
         type: number
         default: 2
       debounce_seconds:
-        description: Wait before reviewing, so a burst of pushes collapses into one review
+        description: Wait before reviewing, so a burst of pushes collapses into one review (PRs are marked ready only once CI is green)
         type: number
-        default: 120
+        default: 30
       ignore_regex:
         description: Changed files matching this (ERE) are not reviewed
         type: string
