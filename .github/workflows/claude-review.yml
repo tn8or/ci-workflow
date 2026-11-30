@@ -24,6 +24,10 @@ on:
         description: Wait before reviewing, so a burst of pushes collapses into one review (PRs are marked ready only once CI is green)
         type: number
         default: 30
+      instructions_regex:
+        description: Agent instruction files (ERE). Always reviewed, even if ignore_regex matches, and always with the main model
+        type: string
+        default: '(^|/)(AGENTS|CLAUDE)\.md$'
       ignore_regex:
         description: Changed files matching this (ERE) are not reviewed
         type: string
@@ -97,6 +101,7 @@ jobs:
         id: gate
         env:
           IGNORE: ${{ inputs.ignore_regex }}
+          INSTRUCTIONS: ${{ inputs.instructions_regex }}
           MODEL: ${{ inputs.model }}
           SMALL_MODEL: ${{ inputs.small_model }}
           SMALL_LINES: ${{ inputs.small_lines }}
@@ -130,7 +135,7 @@ jobs:
           else
             changed=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | "\(.changes)\t\(.filename)"')
           fi
-          changed=$(awk -F'\t' -v re="$IGNORE" 'NF && $2 !~ re' <<<"$changed")
+          changed=$(awk -F'\t' -v re="$IGNORE" -v keep="$INSTRUCTIONS" 'NF && ($2 !~ re || $2 ~ keep)' <<<"$changed")
           if [ -z "$changed" ]; then
             "$RUNNER_TEMP/ledger.sh" add "$sha12" "skipped, only docs, tests or lockfiles changed"
             skip "nothing reviewable changed"
@@ -139,7 +144,13 @@ jobs:
           lines=$(awk -F'\t' '{s+=$1} END{print s+0}' <<<"$changed")
 
           # Proportionality: small diffs get the small model, later rounds raise only serious issues.
-          if [ "$lines" -le "$SMALL_LINES" ]; then model=$SMALL_MODEL; turns=6; else model=$MODEL; turns=12; fi
+          # Instruction files need the whole file in mind (contradictions), so they get the main model.
+          has_instructions=$(cut -f2 <<<"$changed" | grep -cE "$INSTRUCTIONS" || true)
+          if [ "$lines" -le "$SMALL_LINES" ] && [ "$has_instructions" -eq 0 ]; then
+            model=$SMALL_MODEL; turns=6
+          else
+            model=$MODEL; turns=12
+          fi
           if [ "$rounds" -lt "$FULL_ROUNDS" ]; then mode=full; else mode=followup; fi
           echo "Round $((rounds+1)), $lines changed lines, model $model, mode $mode"
 
@@ -209,6 +220,14 @@ jobs:
             Be proportionate. Never comment on style, naming, formatting, wording, missing tests, refactors, "consider" suggestions, hypothetical edge cases or defensive coding. If you cannot state the concrete input or state that triggers the problem, do not comment.
             Post each as an inline comment on the changed line: severity, how it triggers, smallest fix. At most 5 comments, each under 8 lines. No summary, no "looks fine" comment. If nothing qualifies, post nothing.
 
+            ## Agent instruction files (AGENTS.md, CLAUDE.md)
+            If one of these changed, read the whole file, not just the diff. Treat the changed lines as rules agents will follow, and comment when a change:
+            - contradicts another rule in the same file or in another AGENTS.md/CLAUDE.md in the repo;
+            - contradicts what the code, config or CI in the repo actually does (a wrong path, command, flag, file name or default);
+            - tells agents to do something unsafe or bad practice: weakening a security control, committing secrets, skipping tests or review, force-pushing, broad permissions;
+            - is ambiguous in a way two agents would reasonably follow differently.
+            Name the conflicting line or file in the comment. Wording, tone and length are not findings.
+
             ## Fixed comments
             For each earlier comment marked [open] that the current code clearly fixes, write its id on its own line to `${{ runner.temp }}/claude-fixed.txt`. Write nothing else to that file, and write no other files.
           claude_args: |
@@ -271,6 +290,14 @@ jobs:
             ${{ steps.gate.outputs.mode == 'followup' && 'This PR has already been reviewed several times. Raise a new comment only for a HIGH or CRITICAL security issue or a runtime break that will certainly trigger. Leave everything else.' || '' }}
             Be proportionate. Never comment on style, naming, formatting, wording, missing tests, refactors, "consider" suggestions, hypothetical edge cases or defensive coding. If you cannot state the concrete input or state that triggers the problem, do not comment.
             Post each as an inline comment on the changed line: severity, how it triggers, smallest fix. At most 5 comments, each under 8 lines. No summary, no "looks fine" comment. If nothing qualifies, post nothing.
+
+            ## Agent instruction files (AGENTS.md, CLAUDE.md)
+            If one of these changed, read the whole file, not just the diff. Treat the changed lines as rules agents will follow, and comment when a change:
+            - contradicts another rule in the same file or in another AGENTS.md/CLAUDE.md in the repo;
+            - contradicts what the code, config or CI in the repo actually does (a wrong path, command, flag, file name or default);
+            - tells agents to do something unsafe or bad practice: weakening a security control, committing secrets, skipping tests or review, force-pushing, broad permissions;
+            - is ambiguous in a way two agents would reasonably follow differently.
+            Name the conflicting line or file in the comment. Wording, tone and length are not findings.
 
             ## Fixed comments
             For each earlier comment marked [open] that the current code clearly fixes, write its id on its own line to `${{ runner.temp }}/claude-fixed.txt`. Write nothing else to that file, and write no other files.
