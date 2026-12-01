@@ -264,9 +264,10 @@ jobs:
           ## How to work (do every step before you decide)
           1. Read the whole diff: `{e['DIFF_FILE']}` (all files in scope; page with offset/limit if it is long).
              For a single file you can also run `git diff {e['DIFFBASE']}...HEAD -- <file>`.
-          2. Read the repo's own knowledge for the paths touched: the root AGENTS.md/CLAUDE.md and any nested one
-             above a changed file, and the docs/ runbook that AGENTS.md or the changed code points to. Note the
-             rules, gotchas and past incidents (HOME-N, #N) that apply to these paths.
+          2. Read the repo's own knowledge for the paths touched: the root AGENTS.md (skip it if a CLAUDE.md already
+             loaded it into your context), any nested AGENTS.md/CLAUDE.md above a changed file, and the docs/
+             runbook that AGENTS.md or the changed code points to. Note the rules, gotchas and past incidents
+             (HOME-N, #N) that apply to these paths, and check the change against them.
           3. For each changed hunk, open the file around it and the code that calls it or that it calls. When the
              diff adds or changes a secret, variable, config key, input, path or signature, Grep for every use,
              including unchanged code. Look at how the same problem is already solved elsewhere in the repo.
