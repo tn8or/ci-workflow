@@ -113,6 +113,14 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/react.sh"
 
+          cat > "$RUNNER_TEMP/brief.sh" <<'EOF'
+          #!/usr/bin/env bash
+          # brief.sh [max]: file names on stdin -> one line "`a`, `b` and N more".
+          awk -v max="${1:-5}" 'NF { n++; if (n <= max) out = out (n > 1 ? ", " : "") "`" $0 "`" }
+            END { if (n > max) out = out " and " n - max " more"; print out }'
+          EOF
+          chmod +x "$RUNNER_TEMP/brief.sh"
+
       - name: Gate
         id: gate
         env:
@@ -151,9 +159,13 @@ jobs:
           else
             changed=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | "\(.changes)\t\(.filename)"')
           fi
-          changed=$(awk -F'\t' -v re="$IGNORE" -v keep="$INSTRUCTIONS" 'NF && ($2 !~ re || $2 ~ keep)' <<<"$changed")
+          all=$changed
+          changed=$(awk -F'\t' -v re="$IGNORE" -v keep="$INSTRUCTIONS" 'NF && ($2 !~ re || $2 ~ keep)' <<<"$all")
+          # What the ignore rule drops is named in the ledger, so a skipped file never looks like a clean one.
+          ignored=$(awk -F'\t' -v re="$IGNORE" -v keep="$INSTRUCTIONS" 'NF && $2 ~ re && $2 !~ keep {print $2}' <<<"$all")
+          nignored=$(grep -c . <<<"$ignored" || true)
           if [ -z "$changed" ]; then
-            "$RUNNER_TEMP/ledger.sh" add "$sha12" "skipped, only docs, tests or lockfiles changed"
+            "$RUNNER_TEMP/ledger.sh" add "$sha12" "not reviewed, only files under the ignore rule changed: $("$RUNNER_TEMP/brief.sh" 5 <<<"$ignored")"
             skip "nothing reviewable changed"
           fi
           files=$(cut -f2 <<<"$changed")
@@ -192,6 +204,8 @@ jobs:
             echo "lines=$lines"
             echo "nfiles=$(grep -c . <<<"$files")"
             echo "files<<$d"; echo "$files"; echo "$d"
+            echo "nignored=$nignored"
+            echo "ignored<<$d"; echo "$ignored"; echo "$d"
             echo "prior<<$d"; echo "${prior:-none}"; echo "$d"
           } >> "$GITHUB_OUTPUT"
 
@@ -229,6 +243,7 @@ jobs:
           docs=$(git ls-files 'docs/*' | head -200 || true)
 
           export DIFF_FILE="$RUNNER_TEMP/review.diff" FIXED_FILE="$RUNNER_TEMP/claude-fixed.txt"
+          export UNCHECKED_FILE="$RUNNER_TEMP/claude-unchecked.txt"
           export KNOWLEDGE="${knowledge:-none}" DOCS="${docs:-none}"
           d=$(openssl rand -hex 16)
           {
@@ -309,7 +324,14 @@ jobs:
 
           ## Fixed comments
           For each earlier comment marked [open] that the current code clearly fixes, write its id on its own line
-          to `{e['FIXED_FILE']}`. Write nothing else to that file, and write no other files.""")
+          to `{e['FIXED_FILE']}`. Write nothing else to that file.
+
+          ## What you did not check
+          Posting nothing must mean you checked everything in scope, so say where you did not. For each file in
+          scope you did not get to, file too large to read fully, suspicion you could neither confirm nor rule
+          out, or check you could not run with your tools, write one short line (under 120 characters, file name
+          first) to `{e['UNCHECKED_FILE']}`. If you checked everything, do not create that file.
+          Write no files other than these two.""")
           PY
             echo "$d"
           } >> "$GITHUB_OUTPUT"
@@ -406,6 +428,8 @@ jobs:
           LINES: ${{ steps.gate.outputs.lines }}
           NFILES: ${{ steps.gate.outputs.nfiles }}
           FILES: ${{ steps.gate.outputs.files }}
+          IGNORED: ${{ steps.gate.outputs.ignored }}
+          NIGNORED: ${{ steps.gate.outputs.nignored }}
         run: |
           set -uo pipefail
           if [ "$OAUTH_OUTCOME" = success ]; then via="subscription"; exec_file="$OAUTH_EXEC"
@@ -418,6 +442,7 @@ jobs:
           diffs=$(tools 'select(.name=="Bash") | .input.command // empty' | grep -E '^git diff' || true)
           ndiff=$(grep -c . <<<"$diffs" || true)
           reads=$(tools 'select(.name=="Read") | .input.file_path // empty' | sort -u)
+          unread=""
           if grep -qF "$RUNNER_TEMP/review.diff" <<<"$reads"; then
             covered=$NFILES   # the prepared diff holds every file in scope
           elif [ "$ndiff" -gt 0 ] && grep -qvE ' -- ' <<<"$diffs"; then
@@ -425,7 +450,8 @@ jobs:
           else
             covered=0
             while IFS= read -r f; do
-              [ -n "$f" ] && grep -qF -- "$f" <<<"$diffs" && covered=$((covered+1))
+              [ -n "$f" ] || continue
+              if grep -qF -- "$f" <<<"$diffs"; then covered=$((covered+1)); else unread+="$f"$'\n'; fi
             done <<<"$FILES"
           fi
           opened=$(grep -vF "$RUNNER_TEMP/review.diff" <<<"$reads" | grep -c . || true)
@@ -438,17 +464,45 @@ jobs:
           comments=$(gh api --paginate "repos/$REPO/pulls/$PR/comments" \
             --jq "[.[] | select(.user.login==\"github-actions[bot]\" and .created_at >= \"$REVIEW_START\")] | length" | awk '{s+=$1} END{print s+0}')
           resolved=$(cat "$RUNNER_TEMP/resolved-count" 2>/dev/null || echo 0)
+
+          # Everything this review did not look at, so "no findings" is never mistaken for "all checked".
+          # Gaps in the review itself make it incomplete; the ignore rule and follow-up scope are by design.
+          unchecked=""
+          if [ -s "$RUNNER_TEMP/claude-unchecked.txt" ]; then
+            unchecked=$(grep . "$RUNNER_TEMP/claude-unchecked.txt" | tr -d '`<>|\r' | cut -c1-150 | head -5)
+          fi
+          nunchecked=$(grep -c . <<<"$unchecked" || true)
+          nunread=$(grep -c . <<<"$unread" || true)
+          subtype=$(res .subtype)
+          gaps=()
+          [ "$nunread" -gt 0 ] && gaps+=("diff not read for $("$RUNNER_TEMP/brief.sh" 3 <<<"$unread")")
+          [ "$subtype" = error_max_turns ] && gaps+=("stopped at the turn limit before finishing")
+          [ "$nunchecked" -gt 0 ] && gaps+=("reviewer could not check: $(paste -sd';' <<<"$unchecked" | sed 's/;/; /g')")
+          incomplete=${#gaps[@]}
+          [ "${NIGNORED:-0}" -gt 0 ] && gaps+=("not reviewed by the ignore rule: $("$RUNNER_TEMP/brief.sh" 5 <<<"$IGNORED")")
+          [ "$MODE" = followup ] && gaps+=("P2 best-practice notes (follow-up round)")
+          if [ "${#gaps[@]}" -gt 0 ]; then
+            skipped=$(printf '%s; ' "${gaps[@]}"); skipped="Skipped: ${skipped%; }."
+          else
+            skipped="Nothing skipped."
+          fi
+
           if [ "$via" = "none (failed)" ]; then verdict="review failed, see the job log"
           elif [ "$comments" -gt 0 ]; then verdict="$comments finding(s) posted inline"
+          elif [ "$incomplete" -gt 0 ]; then verdict="no findings, but the review did not cover everything"
           else verdict="no findings"; fi
           [ "$resolved" -gt 0 ] && verdict="$verdict, $resolved earlier thread(s) resolved as fixed"
+          clean=false
+          [ "$via" != "none (failed)" ] && [ "$comments" -eq 0 ] && [ "$incomplete" -eq 0 ] && clean=true
           short_model=${MODEL#claude-}
           [ -n "$exec_file" ] || reading="no transcript"
-          if [ -n "$exec_file" ] && [ "$covered" -lt "$NFILES" ]; then
-            echo "::warning::Claude read the diff of only $covered of $NFILES file(s)"
+          if [ "$incomplete" -gt 0 ]; then
+            echo "::warning::Claude review incomplete: $(printf '%s; ' "${gaps[@]:0:$incomplete}")"
           fi
-          note="$verdict. Round $ROUND ($MODE), $NFILES file(s), $LINES changed line(s); $reading. $short_model via $via${turns:+, $turns turns}."
+          note="$verdict. Round $ROUND ($MODE), $NFILES file(s), $LINES changed line(s); $reading. $short_model via $via${turns:+, $turns turns}. $skipped"
+          note=$(tr '\n' ' ' <<<"$note")
           echo "note=$note" >> "$GITHUB_OUTPUT"
+          echo "clean=$clean" >> "$GITHUB_OUTPUT"
           {
             echo "### Claude review: $verdict"
             echo
@@ -461,23 +515,33 @@ jobs:
             [ -n "$turns" ] && echo "| Work | $turns turns, ${secs}s${cost:+, ~\$$cost at API prices} |"
             echo "| Inline comments | $comments |"
             echo "| Threads resolved as fixed | $resolved |"
+            echo "| Skipped | ${skipped#Skipped: } |"
             echo
             echo "<details><summary>Files reviewed</summary>"
             echo
             sed 's/^/- `/; s/$/`/' <<<"$FILES"
             echo
             echo "</details>"
+            if [ "${NIGNORED:-0}" -gt 0 ]; then
+              echo
+              echo "<details><summary>Files not reviewed (ignore rule)</summary>"
+              echo
+              grep . <<<"$IGNORED" | sed 's/^/- `/; s/$/`/'
+              echo
+              echo "</details>"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Like Codex: 👀 while running, 👍 when the review finished with no findings.
+      # Like Codex: 👀 while running, 👍 only when the review finished with no findings and
+      # nothing in scope was left unchecked (files skipped by the ignore rule don't count).
       - name: Reactions
         if: always() && steps.gate.outputs.skip == 'false'
         env:
-          VERDICT: ${{ steps.summary.outputs.note }}
+          CLEAN: ${{ steps.summary.outputs.clean }}
           OK: ${{ steps.review_api.outcome == 'success' || steps.review_oauth.outcome == 'success' }}
         run: |
           "$RUNNER_TEMP/react.sh" del eyes
-          if [ "$OK" = true ] && [[ "$VERDICT" == "no findings"* ]]; then
+          if [ "$OK" = true ] && [ "$CLEAN" = true ]; then
             "$RUNNER_TEMP/react.sh" add '+1'
           fi
 

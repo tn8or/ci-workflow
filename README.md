@@ -5,7 +5,7 @@ local CI followup workflows
 
 `.github/workflows/claude-review.yml` is a reusable review workflow (callers: `tn8or/homelab`, `tn8or/judge-engine`, ...). Per ready PR push it:
 
-- reacts 👀 while it runs and 👍 when the review finished with no findings;
+- reacts 👀 while it runs and 👍 only when the review finished with no findings and nothing in scope was left unchecked;
 - writes the whole diff to a file the review must read first, then has it read the repo's AGENTS.md/CLAUDE.md and `docs/` for the touched paths, the surrounding code and its callers;
 - posts inline findings as P0 (security, data loss, prod break), P1 (break in normal use, broken repo rule) or P2 (realistic edge case or race, going against the repo's own knowledge or tool best practice with a concrete consequence). Rounds after `full_rounds` skip P2 best-practice notes;
-- records what it read and did in a ledger comment and the job summary.
+- records what it read and did in a ledger comment and the job summary, including what it skipped: files dropped by `ignore_regex`, files whose diff it did not read, hitting the turn limit, anything the review itself says it could not check, and P2 best-practice notes in follow-up rounds. "Nothing skipped." is said out loud, so a quiet review can't pass for a complete one.
