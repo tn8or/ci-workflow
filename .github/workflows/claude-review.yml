@@ -439,6 +439,9 @@ jobs:
           prompt: ${{ steps.prep.outputs.prompt }}
           # Post inline comments at once: buffered ones are classified after the run and can be dropped.
           classify_inline_comments: "false"
+          # Agents push to PR branches as these Apps; without this the action refuses the run
+          # ("non-human actor"), and a re-run keeps the same actor.
+          allowed_bots: cursor[bot],chatgpt-codex-connector[bot]
           claude_args: |
             --model ${{ steps.gate.outputs.model }}
             --max-turns ${{ steps.gate.outputs.turns }}
@@ -479,6 +482,9 @@ jobs:
           prompt: ${{ steps.prep.outputs.prompt }}
           # Post inline comments at once: buffered ones are classified after the run and can be dropped.
           classify_inline_comments: "false"
+          # Agents push to PR branches as these Apps; without this the action refuses the run
+          # ("non-human actor"), and a re-run keeps the same actor.
+          allowed_bots: cursor[bot],chatgpt-codex-connector[bot]
           claude_args: |
             --model ${{ steps.gate.outputs.model }}
             --max-turns ${{ steps.gate.outputs.turns }}
