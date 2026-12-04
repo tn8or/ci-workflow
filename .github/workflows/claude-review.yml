@@ -29,9 +29,9 @@ on:
         type: string
         default: '(^|/)(AGENTS|CLAUDE)\.md$'
       ignore_regex:
-        description: Changed files matching this (ERE) are not reviewed
+        description: Changed files matching this (ERE) are not reviewed. Docs (README, docs/, *.md) are reviewed for drift against the code, so leave them out of this
         type: string
-        default: '^(docs/|tests/ansible-test/)|\.md$|\.sha256$|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|uv\.lock|Cargo\.lock|go\.sum)$|(^|/)dashboards?/.*\.json$'
+        default: '^tests/ansible-test/|\.sha256$|\.(png|jpe?g|gif|ico|webp|pdf)$|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|uv\.lock|Cargo\.lock|go\.sum)$|(^|/)dashboards?/.*\.json$'
     secrets:
       # Set one or both. ANTHROPIC_API_KEY is tried first; CLAUDE_CODE_OAUTH_TOKEN
       # (from `claude setup-token`, runs on the Claude subscription) is the fallback.
@@ -299,9 +299,9 @@ jobs:
           print(f"Diff: {total} bytes in {len(blocks)} file(s), " + ("in the prompt" if inline else f"{len(names)} part file(s)"))
           PY
 
-          # The repo's own knowledge: agent instruction files and docs.
+          # The repo's own knowledge: agent instruction files and docs (also what code changes can leave stale).
           knowledge=$(git ls-files | grep -E "$INSTRUCTIONS" || true)
-          docs=$(git ls-files 'docs/*' | head -200 || true)
+          docs=$(git ls-files 'docs/*' '*.md' | grep -vE "$INSTRUCTIONS" | grep -vE '\.(png|jpe?g|gif|ico|webp|pdf|svg|scss|css)$' | head -200 || true)
 
           export FIXED_FILE="$RUNNER_TEMP/claude-fixed.txt" FINDINGS_FILE="$RUNNER_TEMP/claude-findings.md"
           export UNCHECKED_FILE="$RUNNER_TEMP/claude-unchecked.txt" DIFF_SECTION_FILE="$RUNNER_TEMP/diff-section.txt"
@@ -335,7 +335,7 @@ jobs:
           Agent instruction files in the repo:
           {e['KNOWLEDGE']}
 
-          Docs in the repo (runbooks, gotchas):
+          Docs in the repo (README, runbooks, gotchas):
           {e['DOCS']}
 
           ## The diff
@@ -392,6 +392,25 @@ jobs:
             secrets, skipping tests or review, force-pushing, broad permissions;
           - is ambiguous in a way two agents would reasonably follow differently.
           Name the conflicting line or file in the comment. Wording, tone and length are not findings.
+
+          ## Documentation drift
+          Docs (README, docs/, other .md files) are reviewed like code: a wrong doc sends people and agents down
+          the wrong path, and nobody notices until they follow it.
+          - For each changed doc line, check every concrete claim against the repo at HEAD: commands and flags,
+            file and directory paths, variable/input/config names, defaults, versions, ports, step order. Open the
+            code or file it names; do not trust the doc.
+          - For each code change that renames, removes, or changes the behaviour, default, input, path or command
+            of something, Grep README, docs/ and the agent instruction files for it, and flag every line that is
+            now wrong. Such a line is usually unchanged and outside the PR diff: put that finding in the findings
+            file, naming the doc's path:line.
+          - When a doc changed, read the whole doc, not just the diff, and check it the way agent instruction files
+            are checked above: flag a change that contradicts another line in the same doc, another doc, or an
+            AGENTS.md/CLAUDE.md in the repo (two different commands, paths, defaults or orders for the same thing);
+            that tells readers to do something unsafe (weaken a security control, put secrets in Git, skip review
+            or tests, broad permissions); or that is ambiguous in a way two readers would follow differently.
+          Report drift as P2, or P1 when following the doc would break something (wrong command, data loss, a
+          broken deploy). Name both the doc line and the code that disagree. A missing doc for something new,
+          wording, tone and style are not findings.
 
           ## Fixed comments
           For each earlier comment marked [open] that the current code clearly fixes, write its id on its own line
