@@ -74,6 +74,10 @@ jobs:
     # Empty string = no container (runs on the host, as on GitHub-hosted runners).
     container: ${{ inputs.container }}
     timeout-minutes: 30
+    # Job containers default run: steps to sh; the steps below use bash (here-strings, pipefail).
+    defaults:
+      run:
+        shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
