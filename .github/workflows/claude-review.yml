@@ -879,7 +879,15 @@ jobs:
           fi
 
       - name: Hand the workspace back to the runner user
-        # The container runs as root; root-owned files would break the next checkout on this runner.
+        # The container runs as root; root-owned files would break the next job on this runner.
+        # That includes _actions: claude-code-action installs its node_modules there as root,
+        # and the next job's "Set up job" cannot replace them (WAF-460).
         if: always() && inputs.container != ''
         working-directory: ${{ github.workspace }}
-        run: chown -R "$(stat -c %u:%g .)" .
+        run: |
+          owner=$(stat -c %u:%g .)
+          work=$(dirname "$RUNNER_TEMP")
+          for dir in . "$work/_actions" "$RUNNER_TEMP"; do
+            [ -e "$dir" ] && chown -R "$owner" "$dir"
+          done
+          true
