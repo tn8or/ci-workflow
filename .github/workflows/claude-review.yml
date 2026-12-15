@@ -93,6 +93,9 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ca-certificates curl git gh jq openssl python3 unzip >/dev/null
           gh --version | head -1
+          # The checkout belongs to the runner user, not root: without this git sees a repo with
+          # "dubious ownership" and `git diff origin/base...HEAD` fails ("Could not access").
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Debounce
         run: |
