@@ -3,7 +3,7 @@ local CI followup workflows
 
 ## Claude PR review
 
-`.github/workflows/claude-review.yml` is a reusable review workflow (callers: `tn8or/homelab`, `tn8or/judge-engine`, ...). It runs on the Claude subscription only: callers pass `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`). `ANTHROPIC_API_KEY` is still accepted but ignored, because API credits can't pay for Claude Code (HOME-260). Per ready PR push it:
+`.github/workflows/claude-review.yml` is a reusable review workflow (callers: `tn8or/homelab`, `tn8or/judge-engine`, ...). It runs on the Claude subscription only: callers pass `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`). `ANTHROPIC_API_KEY` is still accepted but ignored, because API credits can't pay for Claude Code (HOME-260). It runs on `ubuntu-latest` unless the caller passes `runner` (e.g. `${{ vars.FALCON_RUNNER }}` for self-hosted runners); with `container` (e.g. `debian:trixie`) the job runs in that image, installs `gh`, `jq`, `git` and friends from the distro, and hands the workspace back to the runner user at the end, so nothing is installed on the runner host. Per ready PR push it:
 
 - reacts 👀 while it runs and 👍 only when the review finished with no findings and nothing in scope was left unchecked;
 - reviews only files the PR itself changes (a follow-up round after merging `main` into the branch does not review what `main` brought in);

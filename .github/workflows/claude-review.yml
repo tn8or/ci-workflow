@@ -4,6 +4,14 @@ name: Claude PR review
 on:
   workflow_call:
     inputs:
+      runner:
+        description: runs-on label (e.g. vars.FALCON_RUNNER for self-hosted runners)
+        type: string
+        default: ubuntu-latest
+      container:
+        description: Debian/Ubuntu image to run the job in (e.g. debian:trixie); empty runs on the runner host. Use one on self-hosted runners so nothing is installed on the host
+        type: string
+        default: ''
       model:
         description: Model for normal-sized diffs
         type: string
@@ -62,7 +70,9 @@ permissions:
 jobs:
   review:
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
+    # Empty string = no container (runs on the host, as on GitHub-hosted runners).
+    container: ${{ inputs.container }}
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
@@ -70,6 +80,16 @@ jobs:
       PR: ${{ github.event.pull_request.number }}
       HAS_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
     steps:
+      # GitHub-hosted images ship these tools; a plain container does not. Distro packages only.
+      - name: Install tools in the container
+        if: inputs.container != ''
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl git gh jq openssl python3 unzip >/dev/null
+          gh --version | head -1
+
       - name: Debounce
         run: |
           echo "REVIEW_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
@@ -850,3 +870,9 @@ jobs:
           if [ "${head:0:12}" = "${{ steps.gate.outputs.sha12 }}" ]; then
             "$RUNNER_TEMP/ledger.sh" add "${{ steps.gate.outputs.sha12 }}" "$NOTE"
           fi
+
+      - name: Hand the workspace back to the runner user
+        # The container runs as root; root-owned files would break the next checkout on this runner.
+        if: always() && inputs.container != ''
+        working-directory: ${{ github.workspace }}
+        run: chown -R "$(stat -c %u:%g .)" .
