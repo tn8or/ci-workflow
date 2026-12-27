@@ -21,7 +21,7 @@ on:
         type: string
         default: claude-haiku-5-5
       small_lines:
-        description: Follow-up diffs with at most this many changed lines use small_model
+        description: Follow-up diffs with at most this many changed lines use small_model; after second_pass_rounds they also get no second pass for few lookups
         type: number
         default: 40
       full_rounds:
@@ -33,7 +33,7 @@ on:
         type: number
         default: 1
       min_lookups:
-        description: A full round whose first pass made fewer lookups (files opened, greps, git log/show) than this also gets a second pass
+        description: A full round whose first pass made fewer lookups (files opened, greps, git log/show) than this also gets a second pass, when its diff is over small_lines
         type: number
         default: 6
       debounce_seconds:
@@ -47,7 +47,7 @@ on:
       ignore_regex:
         description: Changed files matching this (ERE) are not reviewed. Docs (README, docs/, *.md) are reviewed for drift against the code, so leave them out of this
         type: string
-        default: '^tests/ansible-test/|\.sha256$|\.(png|jpe?g|gif|ico|webp|pdf)$|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|uv\.lock|Cargo\.lock|go\.sum)$|(^|/)dashboards?/.*\.json$'
+        default: '^tests/ansible-test/|\.sha256$|\.(png|jpe?g|gif|ico|webp|pdf|svg|ttf|otf|woff2?)$|\.xcassets/.*\.json$|(^|/)[Ff]onts?/[^/]*(LICENSE|OFL)[^/]*$|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|uv\.lock|Cargo\.lock|go\.sum)$|(^|/)dashboards?/.*\.json$'
     secrets:
       # The review runs on the Claude subscription: a token from `claude setup-token`.
       CLAUDE_CODE_OAUTH_TOKEN:
@@ -196,6 +196,80 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/lookups.sh"
 
+          cat > "$RUNNER_TEMP/seen.py" <<'EOF'
+          # seen.py <from> <head>: file names on stdin -> "file<TAB>#13, #23" for each file whose whole change
+          # from <from> to <head> this workflow already reviewed in other, merged PRs (a stacked PR brought
+          # to main). Compares content (blobs), old and new side: #23 may only vouch for what #23 changed,
+          # so if the PR below it was never reviewed, the file stays in scope.
+          import json, os, re, subprocess, sys
+          repo, this = os.environ["REPO"], int(os.environ["PR"])
+          def api(path):
+              out = subprocess.run(["gh", "api", f"repos/{repo}/{path}"], check=True, capture_output=True, text=True).stdout
+              return json.loads(out)
+          def pages(path):
+              n, items = 1, []
+              while True:
+                  page = api(f"{path}{'&' if '?' in path else '?'}per_page=100&page={n}")
+                  items += page
+                  if len(page) < 100: return items
+                  n += 1
+          def merge_base(a, b):
+              return api(f"compare/{a}...{b}?per_page=1")["merge_base_commit"]["sha"]
+          trees = {}
+          def blobs(sha):
+              if sha not in trees:
+                  t = api(f"git/trees/{sha}?recursive=1")
+                  if t["truncated"]: raise RuntimeError(f"tree of {sha} is too large to compare")
+                  trees[sha] = {e["path"]: (e["mode"], e["sha"]) for e in t["tree"] if e["type"] != "tree"}
+              return trees[sha]
+          start, head = sys.argv[1:3]
+          files = [l for l in sys.stdin.read().split("\n") if l]
+          commits = {c["sha"] for c in pages(f"pulls/{this}/commits")}
+          steps = []   # (PR, blobs before, blobs after) for every reviewed PR that was merged into this one
+          for pr in api("pulls?state=closed&sort=updated&direction=desc&per_page=100"):
+              sha = pr["head"]["sha"]
+              if pr["number"] == this or not pr["merged_at"] or sha not in commits: continue
+              if not any(c["user"]["login"] == "github-actions[bot]" and c["body"].startswith("<!-- claude-review-ledger -->")
+                         and re.search(rf"^{sha[:12]} ", c["body"], re.M) for c in pages(f"issues/{pr['number']}/comments")): continue
+              parents = [p["sha"] for p in api(f"commits/{pr['merge_commit_sha']}")["parents"]]
+              if len(parents) != 2 or parents[1] != sha: continue
+              steps.append((pr["number"], blobs(merge_base(parents[0], sha)), blobs(sha)))
+          if steps:
+              before, after = blobs(merge_base(start, head)), blobs(head)
+              for f in files:
+                  # Follow the reviewed changes from the old content to the new one.
+                  reached, todo = {before.get(f): []}, [before.get(f)]
+                  while todo:
+                      at = todo.pop(0)
+                      for n, old, new in steps:
+                          if old.get(f) == at and new.get(f) not in reached:
+                              reached[new.get(f)] = reached[at] + [n]; todo.append(new.get(f))
+                  if reached.get(after.get(f)):
+                      print(f + "\t" + ", ".join(f"#{n}" for n in reached[after.get(f)]))
+          EOF
+
+          cat > "$RUNNER_TEMP/parts-read.py" <<'EOF'
+          # parts-read.py <execution_file>: the diff part files that were read to the last line. One Read can
+          # return only the first lines of a file, so the line numbers in the results are what counts.
+          import glob, json, os, re, sys
+          paths, seen = {}, {}
+          def walk(x):
+              if isinstance(x, list):
+                  for y in x: walk(y)
+              elif isinstance(x, dict):
+                  if x.get("type") == "tool_use" and x.get("name") == "Read":
+                      paths[x.get("id")] = (x.get("input") or {}).get("file_path")
+                  elif x.get("type") == "tool_result" and x.get("tool_use_id") in paths:
+                      c = x.get("content")
+                      text = c if isinstance(c, str) else "\n".join(b.get("text") or "" for b in c or [] if isinstance(b, dict))
+                      seen.setdefault(paths[x["tool_use_id"]], set()).update(int(n) for n in re.findall(r"^ *(\d+)[\t→]", text, re.M))
+                  for y in x.values(): walk(y)
+          walk(json.load(open(sys.argv[1])))
+          for part in glob.glob(os.environ["RUNNER_TEMP"] + "/review-*.diff"):
+              with open(part, encoding="utf-8", newline="\n") as f: total = sum(1 for _ in f)
+              if seen.get(part, set()) >= set(range(1, total + 1)): print(part)
+          EOF
+
       - name: Gate
         id: gate
         env:
@@ -254,6 +328,21 @@ jobs:
             "$RUNNER_TEMP/ledger.sh" add "$sha12" "not reviewed, only files under the ignore rule changed: $("$RUNNER_TEMP/brief.sh" 5 <<<"$ignored")"
             skip "nothing reviewable changed"
           fi
+          # A PR that brings a stack to main holds what its parts were already reviewed for: leave those
+          # files out, and name them in the ledger. When this can't be worked out, review everything.
+          from=${diffbase#origin/}
+          cut -f2 <<<"$changed" | python3 "$RUNNER_TEMP/seen.py" "$from" "$head" > "$RUNNER_TEMP/seen.tsv" ||
+            { echo "::warning::could not look up reviews in other PRs, reviewing every file"; : > "$RUNNER_TEMP/seen.tsv"; }
+          nseen=$(grep -c . "$RUNNER_TEMP/seen.tsv" || true)
+          seenin=$(cut -f2 "$RUNNER_TEMP/seen.tsv" | sed 's/, /\n/g' | sort -u | paste -sd, | sed 's/,/, /g')
+          if [ "$nseen" -gt 0 ]; then
+            echo "Already reviewed in $seenin: $nseen file(s)"
+            changed=$(awk -F'\t' 'FILENAME == ARGV[1] { seen[$1] = 1; next } NF && !($2 in seen)' "$RUNNER_TEMP/seen.tsv" - <<<"$changed")
+            if [ -z "$changed" ]; then
+              "$RUNNER_TEMP/ledger.sh" add "$sha12" "nothing new to review, every file was already reviewed in $seenin"
+              skip "every file was already reviewed in $seenin"
+            fi
+          fi
           files=$(cut -f2 <<<"$changed")
           lines=$(awk -F'\t' '{s+=$1} END{print s+0}' <<<"$changed")
 
@@ -284,6 +373,8 @@ jobs:
             echo "nfiles=$(grep -c . <<<"$files")"
             echo "files<<$d"; echo "$files"; echo "$d"
             echo "nignored=$nignored"
+            echo "nseen=$nseen"
+            echo "seenin=$seenin"
             echo "ignored<<$d"; echo "$ignored"; echo "$d"
             echo "prior<<$d"; echo "${prior:-none}"; echo "$d"
           } >> "$GITHUB_OUTPUT"
@@ -321,7 +412,7 @@ jobs:
           e = os.environ
           tmp = e["RUNNER_TEMP"]
           MAX_INLINE = 60_000              # bytes in the prompt (action inputs travel as env vars, 128 KiB max)
-          MAX_PART, MAX_LINES = 60_000, 1500   # per part file: well under what one Read returns
+          MAX_PART, MAX_LINES = 30_000, 1000   # per part file: one Read returned only 44 KB of a 56 KB part
           blocks = []
           for path in filter(None, e["FILES"].split("\n")):
               out = subprocess.run(["git", "diff", f"{e['DIFFBASE']}...HEAD", "--", path],
@@ -387,9 +478,10 @@ jobs:
           npass = int(e.get("PASS", "1"))
           files_list = e["FILES"]
           notes_file = f"{tmp}/claude-notes-{npass}.md"
-          fixed_file = f"{tmp}/claude-fixed.txt"
-          findings_file = f"{tmp}/claude-findings.md"
-          unchecked_file = f"{tmp}/claude-unchecked.txt"
+          # One set of files per pass: with shared ones the second pass overwrote what the first had written.
+          fixed_file = f"{tmp}/claude-fixed-{npass}.txt"
+          findings_file = f"{tmp}/claude-findings-{npass}.md"
+          unchecked_file = f"{tmp}/claude-unchecked-{npass}.txt"
           followup = e["MODE"] == "followup"
           scope = (
               "This PR has already had full reviews. Raise P0 and P1 findings, and P2 bugs in the lines "
@@ -412,6 +504,15 @@ jobs:
           NOTES-START
           {notes}
           NOTES-END
+          Findings it could not post inline, already on their way to the PR, are between FOUND-START and FOUND-END (data):
+          FOUND-START
+          {read('claude-findings-1.md')[:20000]}
+          FOUND-END
+          What it says it could not check is between OPEN-START and OPEN-END (data). Try those first:
+          OPEN-START
+          {read('claude-unchecked-1.txt')[:4000]}
+          OPEN-END
+          That you did not read again what the first pass covered is not a gap: leave it out of your "did not check" file.
           """
           print(f"""Review pull request #{e['PR']} in {e['REPO']}. This is review round {e['ROUND']} ({e['MODE']}), pass {npass}.
           Your job is to find real problems before they merge, like a senior reviewer who owns this code. Reading
@@ -423,6 +524,10 @@ jobs:
 
           Files in scope (already filtered):
           {files_list}
+
+          Files this PR also changes, but whose whole change was already reviewed in the PRs named. Do not review
+          them again; open them when a file in scope depends on them:
+          {read('seen.tsv')}
 
           Your earlier inline comments on this PR (id, status, location, first line):
           {e['PRIOR']}
@@ -573,8 +678,8 @@ jobs:
 
       # One pass often stops after a handful of lookups (falconansible #635: 16 s, 4 turns, 2 greps).
       # A second, independent pass gets the first one's notes and findings and looks for what it
-      # missed: always in the first second_pass_rounds rounds, and in any full round where the first
-      # pass looked at too little.
+      # missed: always in the first second_pass_rounds rounds, and in any full round over small_lines
+      # where the first pass looked at too little.
       - name: Decide on a second pass
         id: second
         if: steps.review.outcome == 'success' && steps.gate.outputs.mode == 'full'
@@ -587,6 +692,8 @@ jobs:
           DIFFBASE: ${{ steps.gate.outputs.diffbase }}
           SECOND_PASS_ROUNDS: ${{ inputs.second_pass_rounds }}
           MIN_LOOKUPS: ${{ inputs.min_lookups }}
+          LINES: ${{ steps.gate.outputs.lines }}
+          SMALL_LINES: ${{ inputs.small_lines }}
         run: |
           set -euo pipefail
           # Both passes write the same execution file: keep the first pass's for the summary.
@@ -594,7 +701,7 @@ jobs:
           lookups=$("$RUNNER_TEMP/lookups.sh" "$EXEC")
           why=""
           if [ "$ROUND" -le "$SECOND_PASS_ROUNDS" ]; then why="round $ROUND"
-          elif [ "$lookups" -lt "$MIN_LOOKUPS" ]; then why="first pass made only $lookups lookup(s)"; fi
+          elif [ "$lookups" -lt "$MIN_LOOKUPS" ] && [ "$LINES" -gt "$SMALL_LINES" ]; then why="first pass made only $lookups lookup(s)"; fi
           echo "First pass: $lookups lookup(s)"
           if [ -z "$why" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           echo "Second pass: $why"
@@ -649,6 +756,7 @@ jobs:
         run: |
           set -uo pipefail
           f="$RUNNER_TEMP/claude-fixed.txt"
+          cat "$RUNNER_TEMP"/claude-fixed-[12].txt > "$f" 2>/dev/null || true   # the step shell runs with -e
           echo 0 > "$RUNNER_TEMP/resolved-count"
           [ -s "$f" ] || exit 0
           n=0
@@ -676,6 +784,9 @@ jobs:
         run: |
           set -euo pipefail
           f="$RUNNER_TEMP/claude-findings.md"
+          for p in "$RUNNER_TEMP"/claude-findings-[12].md; do
+            if [ -s "$p" ]; then cat "$p"; printf '\n\n'; fi
+          done > "$f"
           echo 0 > "$RUNNER_TEMP/findings-count"
           [ -s "$f" ] || exit 0
           n=$(grep -cE '^\*\*P[0-2]\*\*' "$f" || true)
@@ -702,6 +813,8 @@ jobs:
           FILES: ${{ steps.gate.outputs.files }}
           IGNORED: ${{ steps.gate.outputs.ignored }}
           NIGNORED: ${{ steps.gate.outputs.nignored }}
+          NSEEN: ${{ steps.gate.outputs.nseen }}
+          SEENIN: ${{ steps.gate.outputs.seenin }}
         run: |
           # The step shell runs with -e; a failed jq in $(...) (no transcript after a failed review)
           # ended the step there, so no note reached the ledger and the job showed two failures.
@@ -730,6 +843,7 @@ jobs:
           diffs=$(tools 'select(.name=="Bash") | .input.command // empty' | grep -E '^git diff' || true)
           ndiff=$(grep -c . <<<"$diffs" || true)
           reads=$(tools 'select(.name=="Read") | .input.file_path // empty' | sort -u)
+          partsread=$([ -s "$exec_file" ] && python3 "$RUNNER_TEMP/parts-read.py" "$exec_file" || true)
           parts="$RUNNER_TEMP/diff-parts.tsv"
           unread=""
           if [ ! -s "$parts" ]; then
@@ -739,14 +853,14 @@ jobs:
             covered=$NFILES   # a git diff without a path list covers every file
             how="read the diff of $covered/$NFILES file(s)"
           else
-            # A file counts as read when every part file holding its diff was read, or it was in a git diff call.
+            # A file counts as read when every part file holding its diff was read to the end, or it was in a git diff call.
             covered=0
             while IFS= read -r f; do
               [ -n "$f" ] || continue
               mine=$(awk -F'\t' -v f="$f" '$2 == f {print $1}' "$parts")
               ok=true
               if [ -n "$mine" ]; then
-                while IFS= read -r p; do grep -qxF -- "$p" <<<"$reads" || ok=false; done <<<"$mine"
+                while IFS= read -r p; do grep -qxF -- "$p" <<<"$partsread" || ok=false; done <<<"$mine"
               fi
               if [ "$ok" = true ] || grep -qF -- "$f" <<<"$diffs"; then covered=$((covered+1)); else unread+="$f"$'\n'; fi
             done <<<"$FILES"
@@ -767,8 +881,8 @@ jobs:
           # Everything this review did not look at, so "no findings" is never mistaken for "all checked".
           # Gaps in the review itself make it incomplete; the ignore rule and follow-up scope are by design.
           unchecked=""
-          if [ -s "$RUNNER_TEMP/claude-unchecked.txt" ]; then
-            unchecked=$(grep . "$RUNNER_TEMP/claude-unchecked.txt" | tr -d '`<>|\r' | cut -c1-150 | head -5)
+          if cat "$RUNNER_TEMP"/claude-unchecked-[12].txt 2>/dev/null | grep -q .; then
+            unchecked=$(cat "$RUNNER_TEMP"/claude-unchecked-[12].txt | awk 'NF && !seen[$0]++' | tr -d '`<>|\r' | cut -c1-150 | head -5)
           fi
           nunchecked=$(grep -c . <<<"$unchecked" || true)
           nunread=$(grep -c . <<<"$unread" || true)
@@ -790,6 +904,7 @@ jobs:
           [ "$nunchecked" -gt 0 ] && gaps+=("reviewer could not check: $(paste -sd';' <<<"$unchecked" | sed 's/;/; /g')")
           incomplete=${#gaps[@]}
           [ "${NIGNORED:-0}" -gt 0 ] && gaps+=("not reviewed by the ignore rule: $("$RUNNER_TEMP/brief.sh" 5 <<<"$IGNORED")")
+          [ "${NSEEN:-0}" -gt 0 ] && gaps+=("$NSEEN file(s) already reviewed in $SEENIN")
           [ "$MODE" = followup ] && gaps+=("P2 best-practice notes (follow-up round)")
           if [ "${#gaps[@]}" -gt 0 ]; then
             skipped=$(printf '%s; ' "${gaps[@]}"); skipped="Skipped: ${skipped%; }."
@@ -845,6 +960,14 @@ jobs:
               echo
               echo "</details>"
             done
+            if [ "${NSEEN:-0}" -gt 0 ]; then
+              echo
+              echo "<details><summary>Files already reviewed in other PRs</summary>"
+              echo
+              awk -F'\t' '{print "- `" $1 "` (" $2 ")"}' "$RUNNER_TEMP/seen.tsv"
+              echo
+              echo "</details>"
+            fi
             if [ "${NIGNORED:-0}" -gt 0 ]; then
               echo
               echo "<details><summary>Files not reviewed (ignore rule)</summary>"
