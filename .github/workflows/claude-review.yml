@@ -107,11 +107,13 @@ jobs:
           cat > "$RUNNER_TEMP/ledger.sh" <<'EOF'
           #!/usr/bin/env bash
           # Ledger = one PR comment by github-actions[bot] with lines "sha12 YYYY-MM-DD"
-          # and a "Last review:" line saying what the latest run did.
+          # and a "Last review:" line saying what the latest run did. Each run posts a new one and then
+          # deletes the old, so the result stands after the commits it covers in the PR's timeline.
           set -euo pipefail
           marker='<!-- claude-review-ledger -->'
-          cid=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-            --jq ".[] | select(.user.login==\"github-actions[bot]\" and (.body|startswith(\"$marker\"))) | .id" | head -1)
+          cids=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login==\"github-actions[bot]\" and (.body|startswith(\"$marker\"))) | .id")
+          cid=$(tail -1 <<<"$cids")   # the newest, should an old one still be there
           current=""
           if [ -n "$cid" ]; then
             current=$(gh api "repos/$REPO/issues/comments/$cid" --jq .body | grep -E '^[0-9a-f]{12} [0-9]{4}-[0-9]{2}-[0-9]{2}$' || true)
@@ -122,11 +124,10 @@ jobs:
               new=$(printf '%s\n%s %s\n' "$current" "$2" "$(date -u +%F)" | awk 'NF && !seen[$1]++')
               note="${3:-}"
               body="$marker"$'\n'"**Last review** (\`$2\`): ${note:-done}"$'\n\n'"<details><summary>Reviewed commits (do not edit)</summary>"$'\n\n'"$new"$'\n\n'"</details>"
-              if [ -n "$cid" ]; then
-                gh api -X PATCH "repos/$REPO/issues/comments/$cid" -f body="$body" >/dev/null
-              else
-                gh api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
-              fi ;;
+              gh api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
+              for old in $cids; do
+                gh api -X DELETE "repos/$REPO/issues/comments/$old" >/dev/null || echo "::warning::could not delete the old ledger comment $old"
+              done ;;
             *) echo "usage: ledger.sh read | add <sha12> [note]" >&2; exit 2 ;;
           esac
           EOF
