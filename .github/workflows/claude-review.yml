@@ -224,14 +224,19 @@ jobs:
               comments = api(f"issues/comments?sort=created&direction=desc&per_page=100&page={page}")
               for c in comments:
                   if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith("<!-- claude-review-ledger -->"):
-                      ledgers.setdefault(int(c["issue_url"].split("/")[-1]), set()).update(re.findall(r"^([0-9a-f]{12}) ", c["body"], re.M))
+                      ledgers.setdefault(int(c["issue_url"].split("/")[-1]), []).extend(re.findall(r"^([0-9a-f]{12}) ", c["body"], re.M))
               if len(comments) < 100: break
           ledgers.pop(this, None)
           steps = []   # (PR, its changes up to a reviewed commit)
           for pr in api("pulls?state=all&sort=updated&direction=desc&per_page=100") if ledgers else []:
               base = f"{pr['merge_commit_sha']}^1" if pr["merged_at"] else f"origin/{pr['base']['ref']}"
-              for sha in ledgers.get(pr["number"], ()):
+              shas = ledgers.get(pr["number"], [])
+              for sha in shas:
                   steps.append((pr["number"], changes(base, sha)))
+              # A later round reviewed what came since the round before. The same commits merged into
+              # this PR show up here as that step, not as a change from the base.
+              for before, sha in zip(shas, shas[1:]):
+                  steps.append((pr["number"], changes(before, sha)))
           mine = changes(sys.argv[1], "HEAD")
           def covered(f):
               """The PRs whose reviewed changes lead from the old content to the new one, or None."""
