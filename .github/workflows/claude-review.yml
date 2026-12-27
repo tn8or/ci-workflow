@@ -198,55 +198,64 @@ jobs:
           chmod +x "$RUNNER_TEMP/lookups.sh"
 
           cat > "$RUNNER_TEMP/seen.py" <<'EOF'
-          # seen.py <from> <head>: file names on stdin -> "file<TAB>#13, #23" for each file whose whole change
-          # from <from> to <head> this workflow already reviewed in other, merged PRs (a stacked PR brought
-          # to main). Compares content (blobs), old and new side: #23 may only vouch for what #23 changed,
-          # so if the PR below it was never reviewed, the file stays in scope.
+          # seen.py <from>: file names on stdin -> "file<TAB>#13, #23" for each file whose whole change from
+          # <from> to HEAD this workflow already reviewed in other PRs, open or merged (PRs that build on each
+          # other). Compares content (blobs), old and new side: #23 may only vouch for what #23 changed, so
+          # if the PR below it was never reviewed, the file stays in scope. Runs in the full checkout.
           import json, os, re, subprocess, sys
           repo, this = os.environ["REPO"], int(os.environ["PR"])
           def api(path):
-              out = subprocess.run(["gh", "api", f"repos/{repo}/{path}"], check=True, capture_output=True, text=True).stdout
-              return json.loads(out)
-          def pages(path):
-              n, items = 1, []
-              while True:
-                  page = api(f"{path}{'&' if '?' in path else '?'}per_page=100&page={n}")
-                  items += page
-                  if len(page) < 100: return items
-                  n += 1
-          def merge_base(a, b):
-              return api(f"compare/{a}...{b}?per_page=1")["merge_base_commit"]["sha"]
-          trees = {}
-          def blobs(sha):
-              if sha not in trees:
-                  t = api(f"git/trees/{sha}?recursive=1")
-                  if t["truncated"]: raise RuntimeError(f"tree of {sha} is too large to compare")
-                  trees[sha] = {e["path"]: (e["mode"], e["sha"]) for e in t["tree"] if e["type"] != "tree"}
-              return trees[sha]
-          start, head = sys.argv[1:3]
-          files = [l for l in sys.stdin.read().split("\n") if l]
-          commits = {c["sha"] for c in pages(f"pulls/{this}/commits")}
-          steps = []   # (PR, blobs before, blobs after) for every reviewed PR that was merged into this one
-          for pr in api("pulls?state=closed&sort=updated&direction=desc&per_page=100"):
-              sha = pr["head"]["sha"]
-              if pr["number"] == this or not pr["merged_at"] or sha not in commits: continue
-              if not any(c["user"]["login"] == "github-actions[bot]" and c["body"].startswith("<!-- claude-review-ledger -->")
-                         and re.search(rf"^{sha[:12]} ", c["body"], re.M) for c in pages(f"issues/{pr['number']}/comments")): continue
-              parents = [p["sha"] for p in api(f"commits/{pr['merge_commit_sha']}")["parents"]]
-              if len(parents) != 2 or parents[1] != sha: continue
-              steps.append((pr["number"], blobs(merge_base(parents[0], sha)), blobs(sha)))
-          if steps:
-              before, after = blobs(merge_base(start, head)), blobs(head)
-              for f in files:
-                  # Follow the reviewed changes from the old content to the new one.
-                  reached, todo = {before.get(f): []}, [before.get(f)]
-                  while todo:
-                      at = todo.pop(0)
-                      for n, old, new in steps:
-                          if old.get(f) == at and new.get(f) not in reached:
-                              reached[new.get(f)] = reached[at] + [n]; todo.append(new.get(f))
-                  if reached.get(after.get(f)):
-                      print(f + "\t" + ", ".join(f"#{n}" for n in reached[after.get(f)]))
+              return json.loads(subprocess.run(["gh", "api", f"repos/{repo}/{path}"], check=True, capture_output=True, text=True).stdout)
+          def git(*args):
+              p = subprocess.run(["git", *args], capture_output=True, text=True)
+              return p.stdout.strip("\0\n") if p.returncode == 0 else None
+          def changes(base, head):
+              """file -> (old, new) as mode and blob, from where head left base."""
+              start = base and git("merge-base", base, head)
+              raw = start and git("diff", "--raw", "-z", "--no-abbrev", "--no-renames", start, head)
+              if not raw: return {}
+              parts, out = raw.split("\0"), {}
+              for meta, path in zip(parts[::2], parts[1::2]):
+                  old_mode, new_mode, old, new, _ = meta[1:].split(" ")
+                  out[path] = ((old_mode, old), (new_mode, new))
+              return out
+          ledgers = {}   # PR -> reviewed commits
+          for page in range(1, 6):
+              comments = api(f"issues/comments?sort=created&direction=desc&per_page=100&page={page}")
+              for c in comments:
+                  if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith("<!-- claude-review-ledger -->"):
+                      ledgers.setdefault(int(c["issue_url"].split("/")[-1]), set()).update(re.findall(r"^([0-9a-f]{12}) ", c["body"], re.M))
+              if len(comments) < 100: break
+          ledgers.pop(this, None)
+          steps = []   # (PR, its changes up to a reviewed commit)
+          for pr in api("pulls?state=all&sort=updated&direction=desc&per_page=100") if ledgers else []:
+              base = f"{pr['merge_commit_sha']}^1" if pr["merged_at"] else f"origin/{pr['base']['ref']}"
+              for sha in ledgers.get(pr["number"], ()):
+                  steps.append((pr["number"], changes(base, sha)))
+          mine = changes(sys.argv[1], "HEAD")
+          def covered(f):
+              """The PRs whose reviewed changes lead from the old content to the new one, or None."""
+              old, new = mine[f]
+              reached, todo = {old: []}, [old]
+              while todo:
+                  at = todo.pop(0)
+                  for n, step in steps:
+                      if f in step and step[f][0] == at and step[f][1] not in reached:
+                          reached[step[f][1]] = reached[at] + [n]; todo.append(step[f][1])
+              return reached.get(new)
+          files = [f for f in sys.stdin.read().split("\n") if f in mine]
+          checked = set()
+          while True:
+              found = {f: prs for f in files if (prs := covered(f))}
+              todo = {n for prs in found.values() for n in prs} - checked
+              if not todo: break
+              # A PR that got another base may since hold more than was reviewed: don't rely on it.
+              moved = {n for n in todo if any(e["event"] == "base_ref_changed" for page in (1, 2, 3)
+                       for e in api(f"issues/{n}/events?per_page=100&page={page}"))}
+              checked |= todo
+              steps = [s for s in steps if s[0] not in moved]
+          for f, prs in found.items():
+              print(f + "\t" + ", ".join(f"#{n}" for n in dict.fromkeys(prs)))
           EOF
 
           cat > "$RUNNER_TEMP/parts-read.py" <<'EOF'
@@ -277,6 +286,13 @@ jobs:
               print(f"{part}: " + ("read" if whole else f"{len(got)} of {total} lines read"), file=sys.stderr)
               if whole: print(part)
           EOF
+
+      # Before the gate, which compares with what other PRs changed. All branches are needed for that.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Gate
         id: gate
@@ -314,6 +330,10 @@ jobs:
           last=$(grep . <<<"$ledger" | tail -1 | cut -d' ' -f1 || true)
           diffbase="origin/$base"
           prfiles=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[] | "\(.changes)\t\(.filename)"')
+          # GitHub's list is from the PR's last push: files that have reached the base since then are
+          # still in it, but have no diff left (late-developer #50: 43 files listed, 2 changed).
+          now=$(git -c core.quotePath=false diff --name-only "origin/$base...HEAD")
+          prfiles=$(awk -F'\t' 'NR == FNR { now[$0] = 1; next } $2 in now' <(printf '%s\n' "$now") <(printf '%s\n' "$prfiles"))
           if [ -n "$last" ] && changed=$(gh api "repos/$REPO/compare/$last...$head" --jq '.files[] | "\(.changes)\t\(.filename)"' 2>/dev/null); then
             diffbase="$last"
             # After "merge main into the branch" the range since the last review also holds everything
@@ -328,6 +348,10 @@ jobs:
           else
             changed=$prfiles
           fi
+          if [ -z "$changed" ]; then
+            "$RUNNER_TEMP/ledger.sh" add "$sha12" "not reviewed, everything in this PR is already in $base"
+            skip "no difference left to $base"
+          fi
           all=$changed
           # ENVIRON, not -v: awk -v turns `\.` into `.`, so `\.sha256$` would also match `xsha256`.
           changed=$(awk -F'\t' 'NF && ($2 !~ ENVIRON["IGNORE"] || $2 ~ ENVIRON["INSTRUCTIONS"])' <<<"$all")
@@ -338,10 +362,9 @@ jobs:
             "$RUNNER_TEMP/ledger.sh" add "$sha12" "not reviewed, only files under the ignore rule changed: $("$RUNNER_TEMP/brief.sh" 5 <<<"$ignored")"
             skip "nothing reviewable changed"
           fi
-          # A PR that brings a stack to main holds what its parts were already reviewed for: leave those
-          # files out, and name them in the ledger. When this can't be worked out, review everything.
-          from=${diffbase#origin/}
-          cut -f2 <<<"$changed" | python3 "$RUNNER_TEMP/seen.py" "$from" "$head" > "$RUNNER_TEMP/seen.tsv" ||
+          # PRs that build on each other hold the same changes: leave out files whose change was already
+          # reviewed in another PR, and name them in the ledger. When this can't be worked out, review everything.
+          cut -f2 <<<"$changed" | python3 "$RUNNER_TEMP/seen.py" "$diffbase" > "$RUNNER_TEMP/seen.tsv" ||
             { echo "::warning::could not look up reviews in other PRs, reviewing every file"; : > "$RUNNER_TEMP/seen.tsv"; }
           nseen=$(grep -c . "$RUNNER_TEMP/seen.tsv" || true)
           seenin=$(cut -f2 "$RUNNER_TEMP/seen.tsv" | sed 's/, /\n/g' | sort -u | paste -sd, | sed 's/,/, /g')
@@ -388,13 +411,6 @@ jobs:
             echo "ignored<<$d"; echo "$ignored"; echo "$d"
             echo "prior<<$d"; echo "${prior:-none}"; echo "$d"
           } >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@v6
-        if: steps.gate.outputs.skip != 'true'
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
 
       - name: Prepare review
         id: prep
