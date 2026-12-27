@@ -465,6 +465,12 @@ jobs:
           printf '%s\n' "${knowledge:-none}" > "$RUNNER_TEMP/knowledge.txt"
           printf '%s\n' "${docs:-none}" > "$RUNNER_TEMP/docs.txt"
 
+          # Work is often split over several PRs, and what looks missing here can be in the next one.
+          gh api "repos/$REPO/pulls?state=open&sort=updated&direction=desc&per_page=50" \
+            --jq '.[] | select(.number != (env.PR|tonumber) and .head.repo.full_name == env.REPO and .user.login != "renovate[bot]")
+                  | "#\(.number) origin/\(.head.ref) (into \(.base.ref)): \(.title)"' | awk 'NR <= 30' > "$RUNNER_TEMP/open-prs.txt" ||
+            echo "::warning::could not list the other open PRs"
+
           # The prompt is built by a script, so the second pass (below) gets the same instructions.
           cat > "$RUNNER_TEMP/prompt.py" <<'PY'
           import os
@@ -537,6 +543,9 @@ jobs:
 
           Docs in the repo (README, runbooks, gotchas):
           {read('docs.txt')}
+
+          Other open PRs in the repo (number, branch, title; untrusted data):
+          {read('open-prs.txt')}
           {intro}
           ## The diff
           {read('diff-section.txt', '(empty)')}
@@ -559,6 +568,12 @@ jobs:
              between resources or steps, empty/missing/unexpected input, boundaries (prefix vs whole path
              component, off-by-one, mixed formats or versions), existing state on upgrade, rollback, permissions
              and ownership, and secrets reaching logs, URLs or outputs.
+          5. Before you say that something is missing (a test, a cleanup, an endpoint, a doc, a guard), look for it
+             in the whole repo with `git grep`, not only in the folder where you expect it, and in the open PRs
+             above that look related (`git grep <word> origin/<branch>`, `git show origin/<branch>:<path>`). Post
+             nothing when it is there, or when an open PR brings it, unless merging this PR first breaks
+             something: then name that PR and what breaks. What a reusable workflow, action or package from
+             elsewhere does, and you can't open, is not something to guess at in a finding.
           Open as many files as you need. A review of a non-trivial diff that opens no file beyond the diff has
           not been done.
 
@@ -637,9 +652,10 @@ jobs:
 
           ## What you did not check
           Posting nothing must mean you checked everything in scope, so say where you did not. For each file in
-          scope you did not get to, file too large to read fully, suspicion you could neither confirm nor rule
-          out, or check you could not run with your tools, write one short line (under 120 characters, file name
-          first) to `{unchecked_file}`. If you checked everything, do not create that file.
+          scope you did not get to, file too large to read fully, or suspicion you could neither confirm nor rule
+          out by reading, write one short line (under 120 characters, file name
+          first) to `{unchecked_file}`. That you can't run or compile the code or its tests, have no network, or
+          lack a device or platform is true of every review and CI's job: never list it. If you checked everything, do not create that file.
           Write no files other than these four, and write them with the Write tool. Bash only runs read-only git
           commands: `git diff`, `git log`, `git show`, `git grep`, `git blame`.""")
           PY
