@@ -1,0 +1,25 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "enabledManagers": [
+    "github-actions"
+  ],
+  "minimumReleaseAge": "2 days",
+  "minimumReleaseAgeBehaviour": "timestamp-optional",
+  "timezone": "Europe/Copenhagen",
+  "schedule": [
+    "* * * * 1"
+  ],
+  "packageRules": [
+    {
+      "description": "Update the review workflow's actions together, in one PR a week",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "review workflow actions"
+    }
+  ]
+}
