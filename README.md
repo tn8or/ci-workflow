@@ -14,3 +14,15 @@ local CI followup workflows
 - posts findings inline as P0 (security, data loss, prod break), P1 (break in normal use, broken repo rule) or P2 (realistic edge case, ordering or race, changed behaviour with no test where the repo already tests that code, going against the repo's own knowledge or tool best practice with a concrete consequence). Rounds after `full_rounds` skip P2 best-practice notes. A fix that replaces the commented lines comes as a GitHub suggestion block. A finding on a line outside the PR diff, or one the inline comment API refuses, goes into one PR comment instead, with the lines it is about quoted, and still counts in the verdict;
 - resolves its own earlier threads once the code fixes them. That needs `contents: write`, which callers don't grant to a job that reads untrusted PR content, so it usually replies "Fixed in `<sha>`" in the thread instead, once, for a human to resolve;
 - records what it read and did (passes, lookups, turns) in a ledger comment (a new one per round, the old one is deleted, so it stands after the commits it covers) and the job summary (the job log lists every tool call, paths only), including what it skipped: files dropped by `ignore_regex` (images, fonts, lock files, Xcode asset catalogs), files already reviewed in other PRs, files whose diff it did not read, hitting the turn limit, anything the review itself says it could not check (not that it can't run tests, which is CI's job), and P2 best-practice notes in follow-up rounds. "Nothing skipped." is said out loud, so a quiet review can't pass for a complete one.
+
+## Checks and versions
+
+`check.yml` runs actionlint (with shellcheck) on every PR and on `main`, and releases from `main`.
+
+Releases are tags: `vX.Y.Z` stays put, `v1` moves to the newest one. A caller picks what it follows:
+
+- `@v1`: gets a change when it is released.
+- `@<commit> # vX.Y.Z`: gets it when Renovate's PR is merged (needed where actions must be pinned, as in `WeAreFalcon/agent-kit`).
+- `@main`: gets every merge at once, before any check has run.
+
+Releases happen by themselves: when a merge to `main` changes `claude-review.yml` and actionlint passes, `scripts/release.sh` tags the next patch version and moves `v1`. For a minor or major version, push that tag (e.g. `v1.1.0`) on `main` by hand and re-run the `release` job, which moves the major tag.
