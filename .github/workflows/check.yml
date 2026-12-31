@@ -29,3 +29,20 @@ jobs:
           echo "$SHA256  $dir/al.tgz" | sha256sum -c -
           tar -xzf "$dir/al.tgz" -C "$dir" actionlint
           "$dir/actionlint"
+
+  # After a merge to main: tag the next version and move v1, when the review workflow changed.
+  release:
+    needs: actionlint
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+      - run: scripts/release.sh "$GITHUB_SHA"

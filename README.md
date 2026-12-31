@@ -17,19 +17,12 @@ local CI followup workflows
 
 ## Checks and versions
 
-`check.yml` runs actionlint (with shellcheck) on every PR and on `main`.
+`check.yml` runs actionlint (with shellcheck) on every PR and on `main`, and releases from `main`.
 
 Releases are tags: `vX.Y.Z` stays put, `v1` moves to the newest one. A caller picks what it follows:
 
 - `@v1`: gets a change when it is released.
 - `@<commit> # vX.Y.Z`: gets it when Renovate's PR is merged (needed where actions must be pinned, as in `WeAreFalcon/agent-kit`).
-- `@main`: gets every merge at once, tested or not.
+- `@main`: gets every merge at once, before any check has run.
 
-To release, once `check` is green on `main`:
-
-```
-git fetch origin main --tags --force
-git tag v1.0.1 origin/main
-git tag -f v1 origin/main
-git push --atomic --force origin refs/tags/v1.0.1 refs/tags/v1
-```
+Releases happen by themselves: when a merge to `main` changes `claude-review.yml` and actionlint passes, `scripts/release.sh` tags the next patch version and moves `v1`. For a minor or major version, push that tag (e.g. `v1.1.0`) on `main` by hand and re-run the `release` job, which moves the major tag.
