@@ -198,10 +198,11 @@ jobs:
           chmod +x "$RUNNER_TEMP/lookups.sh"
 
           cat > "$RUNNER_TEMP/seen.py" <<'EOF'
-          # seen.py <from>: file names on stdin -> "file<TAB>#13, #23" for each file whose whole change from
+          # seen.py <from> [own]: file names on stdin -> "file<TAB>#13, #23" for each file whose whole change from
           # <from> to HEAD this workflow already reviewed in other PRs, open or merged (PRs that build on each
           # other). Compares content (blobs), old and new side: #23 may only vouch for what #23 changed, so
           # if the PR below it was never reviewed, the file stays in scope. Runs in the full checkout.
+          # With "own", earlier rounds of this PR count too ("this PR"): for when its commits were rewritten.
           import json, os, re, subprocess, sys
           repo, this = os.environ["REPO"], int(os.environ["PR"])
           def api(path):
@@ -226,7 +227,7 @@ jobs:
                   if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith("<!-- claude-review-ledger -->"):
                       ledgers.setdefault(int(c["issue_url"].split("/")[-1]), []).extend(re.findall(r"^([0-9a-f]{12}) ", c["body"], re.M))
               if len(comments) < 100: break
-          ledgers.pop(this, None)
+          if sys.argv[2:] != ["own"]: ledgers.pop(this, None)
           steps = []   # (PR, its changes up to a reviewed commit)
           for pr in api("pulls?state=all&sort=updated&direction=desc&per_page=100") if ledgers else []:
               base = f"{pr['merge_commit_sha']}^1" if pr["merged_at"] else f"origin/{pr['base']['ref']}"
@@ -235,7 +236,9 @@ jobs:
                   steps.append((pr["number"], changes(base, sha)))
               # A later round reviewed what came since the round before. The same commits merged into
               # this PR show up here as that step, not as a change from the base.
+              # Not after a rebase: from where the two parted, there are also changes from the base.
               for before, sha in zip(shas, shas[1:]):
+                  if git("merge-base", "--is-ancestor", before, sha) is None: continue
                   steps.append((pr["number"], changes(before, sha)))
           mine = changes(sys.argv[1], "HEAD")
           def covered(f):
@@ -260,7 +263,7 @@ jobs:
               checked |= todo
               steps = [s for s in steps if s[0] not in moved]
           for f, prs in found.items():
-              print(f + "\t" + ", ".join(f"#{n}" for n in dict.fromkeys(prs)))
+              print(f + "\t" + ", ".join("this PR" if n == this else f"#{n}" for n in dict.fromkeys(prs)))
           EOF
 
           cat > "$RUNNER_TEMP/parts-read.py" <<'EOF'
@@ -339,7 +342,19 @@ jobs:
           # still in it, but have no diff left (late-developer #50: 43 files listed, 2 changed).
           now=$(git -c core.quotePath=false diff --name-only "origin/$base...HEAD")
           prfiles=$(awk -F'\t' 'NR == FNR { now[$0] = 1; next } $2 in now' <(printf '%s\n' "$now") <(printf '%s\n' "$prfiles"))
-          if [ -n "$last" ] && changed=$(gh api "repos/$REPO/compare/$last...$head" --jq '.files[] | "\(.changes)\t\(.filename)"' 2>/dev/null); then
+          # After a rebase or another force push, the last reviewed commit is not in the checkout, and a
+          # diff from it fails or also shows what the base got (rootcellar #80). Then compare with the base,
+          # and leave out the files whose change in this PR is as it was. That needs the old commit, which
+          # GitHub still has; without it, every file is reviewed.
+          own=""
+          if [ -n "$last" ] && ! git merge-base --is-ancestor "$last" HEAD 2>/dev/null; then
+            echo "The last reviewed commit $last is no longer in this branch"
+            own=own
+            { full=$(gh api "repos/$REPO/commits/$last" --jq .sha) &&
+              git -c credential.helper= -c credential.helper='!gh auth git-credential' fetch -q --no-tags origin "$full"; } ||
+              echo "::warning::could not fetch $last, reviewing every file again"
+          fi
+          if [ -n "$last" ] && [ -z "$own" ] && changed=$(gh api "repos/$REPO/compare/$last...$head" --jq '.files[] | "\(.changes)\t\(.filename)"' 2>/dev/null); then
             diffbase="$last"
             # After "merge main into the branch" the range since the last review also holds everything
             # main brought in. Review only files the PR itself changes: inline comments can't land
@@ -368,8 +383,9 @@ jobs:
             skip "nothing reviewable changed"
           fi
           # PRs that build on each other hold the same changes: leave out files whose change was already
-          # reviewed in another PR, and name them in the ledger. When this can't be worked out, review everything.
-          cut -f2 <<<"$changed" | python3 "$RUNNER_TEMP/seen.py" "$diffbase" > "$RUNNER_TEMP/seen.tsv" ||
+          # reviewed in another PR (or in this one, before a rebase), and name them in the ledger.
+          # When this can't be worked out, review everything.
+          cut -f2 <<<"$changed" | python3 "$RUNNER_TEMP/seen.py" "$diffbase" ${own:+"$own"} > "$RUNNER_TEMP/seen.tsv" ||
             { echo "::warning::could not look up reviews in other PRs, reviewing every file"; : > "$RUNNER_TEMP/seen.tsv"; }
           nseen=$(grep -c . "$RUNNER_TEMP/seen.tsv" || true)
           seenin=$(cut -f2 "$RUNNER_TEMP/seen.tsv" | sed 's/, /\n/g' | sort -u | paste -sd, | sed 's/,/, /g')
